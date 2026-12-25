@@ -1,0 +1,559 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#d7d7d7">
+<title>Night Dragon</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #d7d7d7; overflow: hidden; }
+  body { overscroll-behavior: none; -webkit-user-select: none; user-select: none;
+         -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+  canvas { display: block; width: 100vw; height: 100vh; height: 100dvh; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* ============ Night Dragon ============
+   Left half of the screen: joystick (appears where you touch)
+   FIRE / BLADE buttons: hold (you can hold both together with the joystick)
+   Keyboard: WASD / arrows move, Space fire, F blade, R restart
+*/
+const cv = document.getElementById("c");
+const ctx = cv.getContext("2d");
+const WORLD = 5000;
+let W = 800, H = 600, z = 1, dpr = 1;
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = cv.width = Math.max(200, Math.floor(window.innerWidth * dpr));
+  H = cv.height = Math.max(200, Math.floor(window.innerHeight * dpr));
+  z = Math.min(W, H) / 650;
+}
+window.addEventListener("resize", resize);
+window.addEventListener("orientationchange", () => setTimeout(resize, 200));
+resize();
+
+/* ---------- dragon shape (top view, head up) ---------- */
+const RIGHT_HALF = [
+  [0,-42],[5,-33],[7,-22],[12,-15],[40,-21],[75,-19],[102,-6],
+  [84,8],[74,22],[66,11],[54,26],[44,13],[31,27],[21,12],
+  [13,19],[7,24],[4,40],[3,62]
+];
+const DRAGON = RIGHT_HALF.concat(RIGHT_HALF.slice().reverse().map(p => [-p[0], p[1]]));
+const FIN_RED = [[-2,60],[-14,64],[-28,80],[-24,98],[-8,102],[-1,84]];
+const FIN_BLACK = [[2,60],[14,66],[26,82],[22,100],[8,102],[1,84]];
+
+/* ---------- helpers ---------- */
+const rand = (a, b) => a + Math.random() * (b - a);
+const hyp = Math.hypot;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const angDiff = (a, b) => ((b - a + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
+const randPos = (m = 100) => ({ x: rand(m, WORLD - m), y: rand(m, WORLD - m) });
+
+/* ---------- theme (light / dark) ---------- */
+const LIGHT = { out: "#d7d7d7", world: "#ffffff", grid: "#eeeeee", text: "#000000", line: "#000000",
+  hint: "rgba(0,0,0,0.5)", shadow: "#bebebe", dshadow: "#cdcdcd", sword: "#3c3c3c", arrow: "#6e4614",
+  bladeFill: "#464b5a", bar: "#464646", joyFill: "rgba(0,0,0,0.04)", joyStroke: "#aaaaaa", mm: "#dddddd",
+  dot: "#000000", outline: null, blink: "#3c3c3c", body: "#0c0c0e", meta: "#d7d7d7" };
+const DARK = { out: "#07080b", world: "#13151b", grid: "#1d2029", text: "#e8eaf0", line: "#05060a",
+  hint: "rgba(255,255,255,0.55)", shadow: "#000000", dshadow: "#000000", sword: "#aab0c2", arrow: "#d2ad72",
+  bladeFill: "#a3abc4", bar: "#2a2d38", joyFill: "rgba(255,255,255,0.05)", joyStroke: "#5d6272", mm: "#262a35",
+  dot: "#e8eaf0", outline: "#a4aabd", blink: "#8a8fa0", body: "#0c0c0e", meta: "#07080b" };
+let isDark = false;
+try {
+  const saved = localStorage.getItem("nd-theme");
+  isDark = saved ? saved === "dark"
+    : !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+} catch (_) {}
+let TH = isDark ? DARK : LIGHT;
+function applyTheme() {
+  TH = isDark ? DARK : LIGHT;
+  document.documentElement.style.background = TH.out;
+  document.body.style.background = TH.out;
+  const m = document.querySelector('meta[name="theme-color"]');
+  if (m) m.setAttribute("content", TH.meta);
+}
+function toggleTheme() {
+  isDark = !isDark;
+  try { localStorage.setItem("nd-theme", isDark ? "dark" : "light"); } catch (_) {}
+  applyTheme();
+}
+function themeBtn() {
+  return { x: W - 12 * z - 76 * z, y: 12 * z + 130 * z + 10 * z, w: 76 * z, h: 32 * z };
+}
+function hitTheme(x, y) {
+  const b = themeBtn();
+  return x >= b.x - 8 * z && x <= b.x + b.w + 8 * z && y >= b.y - 8 * z && y <= b.y + b.h + 8 * z;
+}
+
+/* ---------- state ---------- */
+let P, foods, enemies, arrows, flames, blades, sparks, cam;
+let dead, deadT, msgT, time, joyC;
+const pointers = new Map();   // pointerId -> {role, x, y}
+const keys = new Set();
+
+function reset() {
+  P = { x: WORLD / 2, y: WORLD / 2, vx: 0, vy: 0, angle: -Math.PI / 2,
+        level: 1, xp: 0, maxHp: 100, hp: 100, hunger: 100,
+        maxEnergy: 100, energy: 100, locked: false, dmg: 1, speed: 1,
+        scale: 0.7, inv: 0, bladeCd: 0, fireAcc: 0, fireDelay: 0, flapT: 0, score: 0 };
+  foods = []; for (let i = 0; i < 35; i++) foods.push(newFood());
+  enemies = []; arrows = []; flames = []; blades = []; sparks = [];
+  pointers.clear(); joyC = null;
+  dead = false; deadT = 0; msgT = 0; time = 0;
+  cam = { x: P.x - W / z / 2, y: P.y - H / z / 2 };
+}
+const radius = () => 34 * P.scale;
+const xpNeed = () => 40 + 30 * P.level;
+
+function newFood(pos, kind) {
+  const p = pos || randPos();
+  return { x: p.x, y: p.y, kind: kind || (Math.random() < 0.66 ? "fish" : "apple"), bob: rand(0, 6.28) };
+}
+
+function gainXp(n) {
+  P.xp += n;
+  let up = false;
+  while (P.xp >= xpNeed()) {
+    P.xp -= xpNeed();
+    P.level++;
+    P.maxHp += 15; P.hp = P.maxHp;
+    P.maxEnergy += 10; P.energy = P.maxEnergy;
+    P.dmg *= 1.12;
+    P.speed = Math.min(1.6, P.speed * 1.04);
+    P.scale = Math.min(1.2, 0.7 + 0.04 * (P.level - 1));
+    up = true;
+  }
+  if (up) msgT = 2;
+}
+
+function burst(x, y, color, n = 10, speed = 160) {
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, 6.28), s = rand(30, speed), life = rand(0.3, 0.7);
+    sparks.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life, max: life, color });
+  }
+}
+
+function hurtPlayer(amount) {
+  if (P.inv > 0) return;
+  P.hp -= amount; P.inv = 0.6;
+  burst(P.x, P.y, "#c81e28", 8);
+  if (P.hp <= 0) dead = true;
+}
+
+function killEnemy(e) {
+  e.dead = true;
+  burst(e.x, e.y, "#e67814", 16, 220);
+  P.score += 10;
+  gainXp(12 + 3 * P.level);
+  if (Math.random() < 0.6) foods.push(newFood(e, "fish"));
+}
+function damageEnemy(e, d) {
+  e.hp -= d; e.flash = 0.1;
+  if (e.hp <= 0 && !e.dead) killEnemy(e);
+}
+
+/* ---------- touch / pointer input ---------- */
+const joyR = () => 90 * z;
+// extra bottom margin so the buttons stay above Netlify's corner badge
+const LIFT = () => 80 * dpr;
+function buttons() {
+  return {
+    fire:  { x: W - 130 * z - 16 * dpr, y: H - 110 * z - LIFT(), r: 70 * z },
+    blade: { x: W - 305 * z - 16 * dpr, y: H - 80 * z - LIFT(), r: 55 * z }
+  };
+}
+function hitButton(x, y) {
+  const b = buttons();
+  for (const k in b) if (hyp(x - b[k].x, y - b[k].y) <= b[k].r * 1.3) return k;
+  return null;
+}
+function roleHeld(role) {
+  for (const p of pointers.values()) if (p.role === role) return true;
+  return false;
+}
+function press(id, x, y) {
+  if (hitTheme(x, y)) { toggleTheme(); return; }
+  if (dead) { if (deadT > 0.6) reset(); return; }
+  let role = null;
+  const b = hitButton(x, y);
+  if (b && !roleHeld(b)) role = b;
+  else if (!b && x < W * 0.5 && !roleHeld("joy")) {
+    role = "joy";
+    const r = joyR();
+    joyC = { x: Math.max(r, x), y: clamp(y, r, H - r) };
+  }
+  if (role) pointers.set(id, { role, x, y });
+}
+function release(id) {
+  const p = pointers.get(id);
+  if (p && p.role === "joy") joyC = null;
+  pointers.delete(id);
+}
+function joyVec() {
+  if (joyC) for (const p of pointers.values()) if (p.role === "joy") {
+    const dx = p.x - joyC.x, dy = p.y - joyC.y, l = hyp(dx, dy), r = joyR();
+    if (l > 0.12 * r) { const m = Math.min(1, l / r); return { x: dx / l * m, y: dy / l * m }; }
+  }
+  return { x: 0, y: 0 };
+}
+function readMove() {
+  const v = joyVec();
+  if (v.x || v.y) return v;
+  const kx = (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0) - (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0);
+  const ky = (keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0) - (keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0);
+  if (kx || ky) { const l = hyp(kx, ky); return { x: kx / l, y: ky / l }; }
+  return { x: 0, y: 0 };
+}
+
+cv.addEventListener("pointerdown", e => {
+  e.preventDefault();
+  try { cv.setPointerCapture(e.pointerId); } catch (_) {}
+  press(e.pointerId, e.clientX * dpr, e.clientY * dpr);
+});
+cv.addEventListener("pointermove", e => {
+  const p = pointers.get(e.pointerId);
+  if (p) { p.x = e.clientX * dpr; p.y = e.clientY * dpr; }
+});
+["pointerup", "pointercancel", "lostpointercapture"].forEach(t =>
+  cv.addEventListener(t, e => release(e.pointerId)));
+window.addEventListener("blur", () => { pointers.clear(); joyC = null; keys.clear(); });
+cv.addEventListener("contextmenu", e => e.preventDefault());
+window.addEventListener("keydown", e => {
+  keys.add(e.code);
+  if (["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.code)) e.preventDefault();
+  if (e.code === "KeyR" && dead) reset();
+  if (e.code === "KeyT") toggleTheme();
+});
+window.addEventListener("keyup", e => keys.delete(e.code));
+
+/* ---------- game step ---------- */
+function step(dt) {
+  if (dead) { deadT += dt; return; }
+  time += dt; msgT = Math.max(0, msgT - dt);
+
+  // movement
+  const mv = readMove();
+  P.vx += mv.x * 1900 * dt; P.vy += mv.y * 1900 * dt;
+  const f = Math.max(0, 1 - 3 * dt);
+  P.vx *= f; P.vy *= f;
+  const ms = 340 * P.speed, sp = hyp(P.vx, P.vy);
+  if (sp > ms) { P.vx *= ms / sp; P.vy *= ms / sp; }
+  P.x = clamp(P.x + P.vx * dt, 40, WORLD - 40);
+  P.y = clamp(P.y + P.vy * dt, 40, WORLD - 40);
+  if (sp > 30) P.angle += angDiff(P.angle, Math.atan2(P.vy, P.vx)) * Math.min(1, 10 * dt);
+  P.flapT += dt * (7 + sp / 45);
+  P.inv = Math.max(0, P.inv - dt);
+  P.bladeCd = Math.max(0, P.bladeCd - dt);
+  const fx = Math.cos(P.angle), fy = Math.sin(P.angle);
+
+  // fire (hold)
+  const fireHeld = roleHeld("fire") || keys.has("Space");
+  const bladeHeld = roleHeld("blade") || keys.has("KeyF");
+  if (P.energy <= 1) P.locked = true;
+  if (P.energy >= 25) P.locked = false;
+  if (fireHeld && !P.locked) {
+    P.energy -= 30 * dt; P.fireDelay = 0.6; P.fireAcc += dt * 45;
+    while (P.fireAcc >= 1) {
+      P.fireAcc -= 1;
+      const a = P.angle + rand(-0.2, 0.2), s = rand(480, 600);
+      flames.push({ x: P.x + fx * 42 * P.scale, y: P.y + fy * 42 * P.scale,
+                    vx: Math.cos(a) * s + P.vx * 0.5, vy: Math.sin(a) * s + P.vy * 0.5,
+                    life: 0.38, max: 0.38, dead: false });
+    }
+  } else {
+    P.fireDelay = Math.max(0, P.fireDelay - dt);
+    if (P.fireDelay <= 0) P.energy = Math.min(P.maxEnergy, P.energy + 22 * dt);
+  }
+
+  // blade (hold)
+  if (bladeHeld && P.bladeCd <= 0) {
+    P.bladeCd = 0.45;
+    blades.push({ x: P.x + fx * 30 * P.scale, y: P.y + fy * 30 * P.scale,
+                  vx: fx * 780 + P.vx * 0.3, vy: fy * 780 + P.vy * 0.3,
+                  spin: 0, travel: 0, hit: new Set(), dead: false });
+  }
+
+  // hunger
+  P.hunger = Math.max(0, P.hunger - 1.6 * dt);
+  if (P.hunger <= 0) { P.hp -= 3 * dt; if (P.hp <= 0) dead = true; }
+
+  // food
+  for (let i = foods.length - 1; i >= 0; i--) {
+    const fd = foods[i], dx = fd.x - P.x, dy = fd.y - P.y, dist = hyp(dx, dy);
+    if (dist > 1 && dist < 110) { fd.x -= dx / dist * 140 * dt; fd.y -= dy / dist * 140 * dt; }
+    if (dist < radius() + 18) {
+      foods.splice(i, 1);
+      let gain;
+      if (fd.kind === "fish") { P.hunger = Math.min(100, P.hunger + 25); P.hp = Math.min(P.maxHp, P.hp + 5); gain = 10; }
+      else { P.hunger = Math.min(100, P.hunger + 15); gain = 6; }
+      P.score++;
+      burst(fd.x, fd.y, "#ffc83c", 6, 90);
+      gainXp(gain);
+    }
+  }
+  while (foods.length < 30) foods.push(newFood());
+
+  // enemies
+  const target = Math.min(25, 3 + 2 * P.level);
+  if (enemies.length < target && Math.random() < 3.6 * dt) {
+    const a = rand(0, 6.28), r = rand(750, 950);
+    const kind = Math.random() < Math.min(0.45, 0.15 + 0.04 * P.level) ? "archer" : "knight";
+    enemies.push({ x: clamp(P.x + Math.cos(a) * r, 50, WORLD - 50), y: clamp(P.y + Math.sin(a) * r, 50, WORLD - 50),
+                   kind, maxHp: (kind === "knight" ? 45 : 30) + 12 * P.level,
+                   hp: (kind === "knight" ? 45 : 30) + 12 * P.level,
+                   speed: (kind === "knight" ? 105 : 85) + 6 * P.level,
+                   r: 17, cd: rand(0.5, 2), flash: 0, strafe: Math.random() < 0.5 ? -1 : 1, dead: false });
+  }
+  for (const e of enemies) {
+    e.flash = Math.max(0, e.flash - dt);
+    const tx = P.x - e.x, ty = P.y - e.y, dist = hyp(tx, ty) || 1, dx = tx / dist, dy = ty / dist;
+    if (e.kind === "knight") {
+      e.x += dx * e.speed * dt; e.y += dy * e.speed * dt;
+      if (dist < radius() + e.r) hurtPlayer(10 + P.level);
+    } else {
+      if (dist > 450) { e.x += dx * e.speed * dt; e.y += dy * e.speed * dt; }
+      else if (dist < 300) { e.x -= dx * e.speed * dt; e.y -= dy * e.speed * dt; }
+      else { e.x += -dy * e.strafe * e.speed * 0.6 * dt; e.y += dx * e.strafe * e.speed * 0.6 * dt; }
+      e.cd -= dt;
+      if (e.cd <= 0 && dist < 700) {
+        e.cd = Math.max(1, 2.4 - 0.08 * P.level);
+        arrows.push({ x: e.x, y: e.y, vx: dx * 380, vy: dy * 380, life: 2.5 });
+      }
+    }
+    for (const o of enemies) if (o !== e) {
+      const ox = e.x - o.x, oy = e.y - o.y, l = hyp(ox, oy);
+      if (l > 0 && l < 30) { e.x += ox / l * 60 * dt; e.y += oy / l * 60 * dt; }
+    }
+  }
+
+  // enemy arrows
+  for (let i = arrows.length - 1; i >= 0; i--) {
+    const a = arrows[i];
+    a.x += a.vx * dt; a.y += a.vy * dt; a.life -= dt;
+    if (a.life <= 0) arrows.splice(i, 1);
+    else if (hyp(a.x - P.x, a.y - P.y) < radius() + 6) { arrows.splice(i, 1); hurtPlayer(7 + P.level * 0.5); }
+  }
+
+  // flames
+  for (const fl of flames) {
+    fl.x += fl.vx * dt; fl.y += fl.vy * dt; fl.life -= dt;
+    if (fl.life <= 0) { fl.dead = true; continue; }
+    for (const e of enemies) if (!e.dead && hyp(fl.x - e.x, fl.y - e.y) < e.r + 10) {
+      damageEnemy(e, 3.2 * P.dmg); fl.dead = true; break;
+    }
+  }
+  flames = flames.filter(f => !f.dead);
+
+  // blades (pierce)
+  for (const b of blades) {
+    const sx = b.vx * dt, sy = b.vy * dt;
+    b.x += sx; b.y += sy; b.travel += hyp(sx, sy); b.spin += dt * 25;
+    if (b.travel > 750) b.dead = true;
+    for (const e of enemies) if (!e.dead && !b.hit.has(e) && hyp(b.x - e.x, b.y - e.y) < e.r + 14) {
+      b.hit.add(e); damageEnemy(e, 26 * P.dmg);
+    }
+  }
+  blades = blades.filter(b => !b.dead);
+  enemies = enemies.filter(e => !e.dead);
+
+  for (const s of sparks) { s.x += s.vx * dt; s.y += s.vy * dt; s.life -= dt; }
+  sparks = sparks.filter(s => s.life > 0);
+
+  // camera
+  const k = Math.min(1, 6 * dt);
+  cam.x += (P.x - W / z / 2 - cam.x) * k;
+  cam.y += (P.y - H / z / 2 - cam.y) * k;
+}
+
+/* ---------- drawing ---------- */
+const SX = x => (x - cam.x) * z;
+const SY = y => (y - cam.y) * z;
+
+function poly(pts, fill, stroke, lw) {
+  ctx.beginPath();
+  ctx.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+  ctx.closePath();
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw || 1; ctx.stroke(); }
+}
+function circle(x, y, r, fill, stroke, lw) {
+  ctx.beginPath(); ctx.arc(x, y, Math.max(0.5, r), 0, 6.2832);
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw || 1; ctx.stroke(); }
+}
+function text(s, x, y, size, color, align, weight) {
+  ctx.font = (weight || "bold") + " " + Math.round(size * z) + "px system-ui, -apple-system, Segoe UI, Roboto, sans-serif";
+  ctx.fillStyle = color; ctx.textAlign = align || "left"; ctx.textBaseline = "middle";
+  ctx.fillText(s, x, y);
+}
+
+function drawDragon() {
+  const fx = Math.cos(P.angle), fy = Math.sin(P.angle), rx = -fy, ry = fx;
+  const flap = 0.10 * Math.sin(P.flapT);
+  const tf = (pts, ox, oy) => pts.map(([x, y]) => {
+    if (Math.abs(x) > 10) x *= 1 + flap;
+    return [SX(P.x + (rx * x + fx * -y) * P.scale + (ox || 0)), SY(P.y + (ry * x + fy * -y) * P.scale + (oy || 0))];
+  });
+  const blink = P.inv > 0 && Math.floor(P.inv * 20) % 2 === 0;
+  const body = blink ? TH.blink : TH.body;
+  poly(tf(DRAGON, 10, 14), TH.dshadow);
+  poly(tf(FIN_RED), "#c81e28");
+  poly(tf(FIN_BLACK), body, TH.outline, 1.5 * z);
+  poly(tf(DRAGON), body, TH.outline, 1.5 * z);
+}
+
+function bar(x, y, w, h, frac, color, label) {
+  ctx.fillStyle = TH.bar; ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = color; ctx.fillRect(x, y, w * clamp(frac, 0, 1), h);
+  ctx.strokeStyle = TH.line; ctx.lineWidth = 2; ctx.strokeRect(x, y, w, h);
+  text(label, x + w + 8 * z, y + h / 2, 13, TH.text, "left");
+}
+
+function draw() {
+  ctx.fillStyle = TH.out; ctx.fillRect(0, 0, W, H);
+  const x0 = SX(0), y0 = SY(0), x1 = SX(WORLD), y1 = SY(WORLD);
+  ctx.fillStyle = TH.world; ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+
+  // grid
+  ctx.strokeStyle = TH.grid; ctx.lineWidth = 1; ctx.beginPath();
+  const yt = Math.max(0, y0), yb = Math.min(H, y1), xl = Math.max(0, x0), xr = Math.min(W, x1);
+  for (let x = Math.floor(cam.x / 100) * 100; x < cam.x + W / z + 100; x += 100)
+    if (x >= 0 && x <= WORLD) { const s = Math.round(SX(x)) + 0.5; ctx.moveTo(s, yt); ctx.lineTo(s, yb); }
+  for (let y = Math.floor(cam.y / 100) * 100; y < cam.y + H / z + 100; y += 100)
+    if (y >= 0 && y <= WORLD) { const s = Math.round(SY(y)) + 0.5; ctx.moveTo(xl, s); ctx.lineTo(xr, s); }
+  ctx.stroke();
+  ctx.strokeStyle = "#c84646"; ctx.lineWidth = Math.max(2, 5 * z); ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+
+  const vis = (x, y, m = 40) => { const sx = SX(x), sy = SY(y); return sx > -m && sx < W + m && sy > -m && sy < H + m; };
+
+  // food
+  for (const f of foods) {
+    if (!vis(f.x, f.y)) continue;
+    const sx = SX(f.x), sy = SY(f.y) + Math.sin(time * 4 + f.bob) * 2 * z;
+    if (f.kind === "fish") {
+      ctx.fillStyle = "#f08c1e";
+      ctx.beginPath(); ctx.ellipse(sx, sy, 12 * z, 6 * z, 0, 0, 6.2832); ctx.fill();
+      poly([[sx + 10 * z, sy], [sx + 18 * z, sy - 6 * z], [sx + 18 * z, sy + 6 * z]], "#f08c1e");
+      circle(sx - 6 * z, sy - z, 2 * z, "#000");
+    } else {
+      circle(sx, sy, 9 * z, "#d21e28");
+      ctx.strokeStyle = "#287828"; ctx.lineWidth = 2; ctx.beginPath();
+      ctx.moveTo(sx, sy - 9 * z); ctx.lineTo(sx + 4 * z, sy - 14 * z); ctx.stroke();
+    }
+  }
+
+  // enemies
+  for (const e of enemies) {
+    if (!vis(e.x, e.y)) continue;
+    const sx = SX(e.x), sy = SY(e.y), r = e.r * z;
+    const c = e.flash > 0 ? "#fff" : (e.kind === "knight" ? "#2846a0" : "#1e823c");
+    circle(sx + 5 * z, sy + 7 * z, r, TH.shadow);
+    circle(sx, sy, r, c, TH.line, 2);
+    const d = hyp(P.x - e.x, P.y - e.y) || 1, dx = (P.x - e.x) / d, dy = (P.y - e.y) / d;
+    ctx.strokeStyle = TH.sword; ctx.lineWidth = e.kind === "knight" ? 4 : 2; ctx.beginPath();
+    ctx.moveTo(sx + dx * r * 0.5, sy + dy * r * 0.5); ctx.lineTo(sx + dx * (r + 12 * z), sy + dy * (r + 12 * z)); ctx.stroke();
+    const bw = 34 * z;
+    ctx.fillStyle = TH.bar; ctx.fillRect(sx - bw / 2, sy - r - 12 * z, bw, 5 * z);
+    ctx.fillStyle = "#dc3232"; ctx.fillRect(sx - bw / 2, sy - r - 12 * z, bw * Math.max(0, e.hp) / e.maxHp, 5 * z);
+  }
+
+  // arrows
+  ctx.strokeStyle = TH.arrow; ctx.lineWidth = 3;
+  for (const a of arrows) {
+    const sx = SX(a.x), sy = SY(a.y), l = hyp(a.vx, a.vy), dx = a.vx / l, dy = a.vy / l;
+    ctx.beginPath(); ctx.moveTo(sx - dx * 12 * z, sy - dy * 12 * z); ctx.lineTo(sx + dx * 8 * z, sy + dy * 8 * z); ctx.stroke();
+  }
+
+  // blades
+  for (const b of blades) {
+    const sx = SX(b.x), sy = SY(b.y), pts = [];
+    for (let i = 0; i < 8; i++) {
+      const rad = (i % 2 === 0 ? 15 : 5) * z, a = b.spin + i * Math.PI / 4;
+      pts.push([sx + Math.cos(a) * rad, sy + Math.sin(a) * rad]);
+    }
+    poly(pts, TH.bladeFill, TH.line, 2);
+  }
+
+  // flames
+  for (const f of flames) {
+    const t = f.life / f.max;
+    circle(SX(f.x), SY(f.y), (5 + 9 * (1 - t)) * z, "rgb(255," + Math.round(60 + 180 * t) + "," + Math.round(20 * t) + ")");
+  }
+
+  drawDragon();
+
+  for (const s of sparks) circle(SX(s.x), SY(s.y), Math.max(1, 4 * s.life / s.max) * z, s.color);
+
+  drawHud();
+}
+
+function drawHud() {
+  bar(15 * z, 12 * z, 200 * z, 18 * z, P.hp / P.maxHp, "#d22832", "HP " + Math.ceil(P.hp) + "/" + P.maxHp);
+  bar(15 * z, 36 * z, 200 * z, 13 * z, P.hunger / 100, "#eb9628", "Hunger");
+  bar(15 * z, 55 * z, 200 * z, 13 * z, P.energy / P.maxEnergy, "#f06e14", "Fire");
+  bar(15 * z, 74 * z, 200 * z, 10 * z, P.xp / xpNeed(), "#3caa50", "XP " + P.xp + "/" + xpNeed());
+  text("Level " + P.level, 15 * z, 106 * z, 26, TH.text);
+  text("Score " + P.score, 15 * z, 136 * z, 14, TH.text);
+  if (msgT > 0) text("LEVEL UP!  -> " + P.level, W / 2, 50 * z, 26, "#c81e28", "center");
+  if (time < 7 && !dead) text("Left side: move   |   hold FIRE and BLADE to attack", W / 2, H - 20 * z, 13, TH.hint, "center");
+
+  // joystick
+  const r = joyR();
+  const c = joyC || { x: r * 1.6, y: H - r * 1.6 };
+  circle(c.x, c.y, r, TH.joyFill, TH.joyStroke, Math.max(2, 4 * z));
+  const v = joyVec();
+  circle(c.x + v.x * r, c.y + v.y * r, Math.max(8, r * 0.42), joyC ? "#78787f" : "#9a9aa2", TH.line, 2);
+
+  // buttons
+  const b = buttons();
+  for (const k in b) {
+    const held = roleHeld(k) || (k === "fire" ? keys.has("Space") : keys.has("KeyF"));
+    const fill = k === "fire" ? (held ? "#f06e14" : "#aa968c") : (held ? "#5a6482" : "#9698a0");
+    circle(b[k].x, b[k].y, b[k].r, fill, TH.line, 3);
+    text(k === "fire" ? "FIRE" : "BLADE", b[k].x, b[k].y, 16, "#fff", "center");
+  }
+
+  // minimap
+  const mm = 130 * z, mx = W - mm - 12 * z, my = 12 * z, k = mm / WORLD;
+  ctx.fillStyle = TH.mm; ctx.fillRect(mx, my, mm, mm);
+  ctx.fillStyle = "#28a03c"; for (const f of foods) ctx.fillRect(mx + f.x * k, my + f.y * k, 2, 2);
+  for (const e of enemies) circle(mx + e.x * k, my + e.y * k, 2, "#dc2828");
+  circle(mx + P.x * k, my + P.y * k, 3, TH.dot);
+  ctx.strokeStyle = TH.line; ctx.lineWidth = 2; ctx.strokeRect(mx, my, mm, mm);
+
+  // theme button
+  const tb = themeBtn();
+  ctx.fillStyle = TH.mm; ctx.fillRect(tb.x, tb.y, tb.w, tb.h);
+  ctx.strokeStyle = TH.line; ctx.lineWidth = 2; ctx.strokeRect(tb.x, tb.y, tb.w, tb.h);
+  text(isDark ? "Light" : "Dark", tb.x + tb.w / 2, tb.y + tb.h / 2, 14, TH.text, "center");
+
+  if (dead) {
+    ctx.fillStyle = "rgba(0,0,0,0.6)"; ctx.fillRect(0, 0, W, H);
+    text("GAME OVER", W / 2, H / 2 - 60 * z, 40, "#fff", "center");
+    text("Level " + P.level + "   Score " + P.score, W / 2, H / 2 - 10 * z, 18, "#fff", "center");
+    text(deadT > 0.6 ? "Tap to restart" : "", W / 2, H / 2 + 30 * z, 18, "#fff", "center");
+  }
+}
+
+/* ---------- main loop ---------- */
+applyTheme();
+reset();
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min((now - last) / 1000, 0.05);
+  last = now;
+  step(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
